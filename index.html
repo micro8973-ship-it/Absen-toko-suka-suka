@@ -226,7 +226,7 @@
       <video id="vDaftar" playsinline muted></video>
       <div class="placeholder" id="phDaftar">
         <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
-        <span>Minta karyawan menghadap kamera,<br>foto diambil otomatis 3 kali</span>
+        <span>Ikuti petunjuk di layar:<br>lihat lurus, toleh kiri, toleh kanan</span>
       </div>
       <div class="guide" id="guideDaftar" style="display:none"><div class="oval" id="ovalDaftar"></div></div>
       <div class="status" id="stDaftar" style="display:none"><span class="dot live"></span><span id="txtDaftar"></span></div>
@@ -253,8 +253,8 @@
 const API_URL = 'https://script.google.com/macros/s/AKfycbxMOjlI0VtmPYjk6PTHaciwizjdMZABODky3KYBCDDpCd_8MhM5-1LAIadQSPAYAz3c/exec';
 
 const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
-const WAJIB_KEDIP = true;        // cek "liveness": harus memejamkan mata supaya tidak bisa pakai foto
-const BATAS_WAKTU_DETIK = 30;    // waktu maksimal scan wajah
+const WAJIB_TOLEH = true;        // cek "orang asli": harus menoleh, foto tidak bisa
+const BATAS_WAKTU_DETIK = 25;    // waktu maksimal scan wajah
 
 /* ================= UTIL ================= */
 const $ = id => document.getElementById(id);
@@ -317,78 +317,78 @@ function matikanKamera(){
   if (streamAktif) streamAktif.getTracks().forEach(t => t.stop());
   streamAktif = null;
 }
+let lokasiTerakhir = null;   // {lat,lng,akurasi,t}
 function ambilLokasi(){
-  return new Promise((res, rej) => {
-    if (!navigator.geolocation) return rej(new Error('Browser tidak mendukung lokasi.'));
+  // Pakai lokasi yang baru saja didapat (< 2 menit) supaya absen berikutnya instan
+  if (lokasiTerakhir && Date.now() - lokasiTerakhir.t < 120000) return Promise.resolve(lokasiTerakhir);
+  if (!navigator.geolocation) return Promise.reject(new Error('Browser tidak mendukung lokasi.'));
+  const minta = (akurat, batas) => new Promise((res, rej) =>
     navigator.geolocation.getCurrentPosition(
-      p => res({ lat: p.coords.latitude, lng: p.coords.longitude, akurasi: p.coords.accuracy }),
-      e => rej(new Error(e.code === 1
-        ? 'Akses lokasi ditolak. Izinkan lokasi di pengaturan browser.'
-        : 'Lokasi tidak terdeteksi. Pastikan GPS aktif lalu coba lagi.')),
-      { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 }
-    );
-  });
+      p => res({ lat: p.coords.latitude, lng: p.coords.longitude, akurasi: p.coords.accuracy, t: Date.now() }),
+      rej, { enableHighAccuracy: akurat, timeout: batas, maximumAge: 60000 }));
+  return minta(true, 8000)
+    .catch(e => { if (e.code === 1) throw e; return minta(false, 8000); })   // GPS lambat -> pakai lokasi jaringan
+    .then(l => (lokasiTerakhir = l))
+    .catch(e => { throw new Error(e.code === 1
+      ? 'Akses lokasi ditolak. Izinkan lokasi di pengaturan browser.'
+      : 'Lokasi tidak terdeteksi. Pastikan GPS aktif lalu coba lagi.'); });
 }
 
-/* ================= DETEKSI KEDIP ================= */
-function ear(mata){ // eye aspect ratio
-  const d = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
-  return (d(mata[1],mata[5]) + d(mata[2],mata[4])) / (2 * d(mata[0],mata[3]));
+/* ================= POSISI KEPALA ================= */
+// 0.5 = lurus. Makin jauh dari 0.5 = makin menoleh. Foto yang dimiringkan tidak mengubah nilai ini.
+function arahKepala(lm){
+  const jaw = lm.getJawOutline(), hidung = lm.getNose()[3];
+  return (hidung.x - jaw[0].x) / (jaw[16].x - jaw[0].x);
 }
+function rataRata(list){
+  const hasil = new Array(128).fill(0);
+  list.forEach(d => d.forEach((v, i) => hasil[i] += v / list.length));
+  return hasil;
+}
+const optCepat = () => new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.4 });
 
 /**
- * Scan wajah sampai dapat descriptor.
- * Kalau WAJIB_KEDIP, menunggu satu kedipan dulu.
+ * Scan wajah untuk absen. Kalau WAJIB_TOLEH: lurus -> menoleh -> lurus lagi,
+ * lalu ambil 3 sidik wajah dan dirata-rata supaya hasilnya stabil.
  */
 async function scanWajah(video, setStatus, setOval){
   const mulai = Date.now();
-  const cepat = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.4 });
-  let dasar = null, sampel = [], fase = WAJIB_KEDIP ? 'kalibrasi' : 'siap', minE = 9;
+  let fase = WAJIB_TOLEH ? 'lurus' : 'ambil', hitung = 0;
+  const kumpulan = [];
 
   while (Date.now() - mulai < BATAS_WAKTU_DETIK * 1000) {
     if (!streamAktif) throw new Error('Kamera berhenti.');
 
-    if (fase === 'siap') {
-      setStatus('Mengenali wajah…');
+    if (fase === 'ambil') {
+      setStatus('Mengenali wajah… tahan');
       const full = await faceapi.detectSingleFace(video, detOpt()).withFaceLandmarks().withFaceDescriptor();
-      if (full) return Array.from(full.descriptor);
-      await sleep(60); continue;
+      if (full && Math.abs(arahKepala(full.landmarks) - 0.5) < 0.12) kumpulan.push(Array.from(full.descriptor));
+      if (kumpulan.length >= 3) return rataRata(kumpulan);
+      continue;
     }
 
-    // Landmark versi ringan supaya cepat di HP
-    const det = await faceapi.detectSingleFace(video, cepat).withFaceLandmarks(true);
-    if (!det) {
-      // wajah sempat hilang saat mata terpejam? anggap tetap di fase yang sama
-      if (fase !== 'tutup') { setOval(false); setStatus('Wajah belum terlihat — posisikan di dalam bingkai'); }
-      await sleep(30); continue;
-    }
-    const lebar = det.detection.box.width / video.videoWidth;
-    if (lebar < 0.2) { setOval(false); setStatus('Dekatkan wajah ke kamera'); await sleep(30); continue; }
+    const det = await faceapi.detectSingleFace(video, optCepat()).withFaceLandmarks(true);
+    if (!det) { setOval(false); setStatus('Wajah belum terlihat — masukkan ke bingkai'); hitung = 0; await sleep(20); continue; }
+    if (det.detection.box.width / video.videoWidth < 0.2) { setOval(false); setStatus('Dekatkan wajah ke kamera'); await sleep(20); continue; }
     setOval(true);
+    const off = Math.abs(arahKepala(det.landmarks) - 0.5);
 
-    const e = (ear(det.landmarks.getLeftEye()) + ear(det.landmarks.getRightEye())) / 2;
-
-    if (fase === 'kalibrasi') {
-      sampel.push(e);
-      setStatus('Buka mata, tahan sebentar…');
-      if (sampel.length >= 5) {
-        sampel.sort((x, y) => x - y);
-        dasar = sampel[Math.floor(sampel.length / 2)];   // median, tahan terhadap kedip tak sengaja
-        fase = 'tunggu';
-      }
-    } else if (fase === 'tunggu') {
-      setStatus('Pejamkan mata ±1 detik, lalu buka 😌');
-      if (e < dasar * 0.8) { fase = 'tutup'; minE = e; }
-      else if (e > dasar) dasar = dasar * 0.8 + e * 0.2;   // ikuti kalau mata makin terbuka
-    } else if (fase === 'tutup') {
-      setStatus('Bagus… sekarang buka mata');
-      minE = Math.min(minE, e);
-      if (e > dasar * 0.9 && e > minE * 1.2) fase = 'siap';
+    if (fase === 'lurus') {
+      setStatus('Lihat lurus ke kamera');
+      hitung = off < 0.1 ? hitung + 1 : 0;
+      if (hitung >= 2) { fase = 'toleh'; hitung = 0; }
+    } else if (fase === 'toleh') {
+      setStatus('Tolehkan kepala sedikit ke kiri atau kanan ↔');
+      hitung = off > 0.14 ? hitung + 1 : 0;
+      if (hitung >= 2) { fase = 'kembali'; hitung = 0; }
+    } else if (fase === 'kembali') {
+      setStatus('Bagus! Sekarang kembali lurus');
+      if (off < 0.09) fase = 'ambil';
     }
     await sleep(15);
   }
-  throw new Error(WAJIB_KEDIP
-    ? 'Waktu habis. Hadapkan wajah lurus ke kamera di tempat terang, pejamkan mata ±1 detik, lalu buka.'
+  throw new Error(WAJIB_TOLEH
+    ? 'Waktu habis. Lihat lurus, tolehkan kepala sedikit, lalu kembali lurus.'
     : 'Waktu habis. Wajah tidak terdeteksi.');
 }
 
@@ -607,19 +607,47 @@ $('btnFoto').onclick = async () => {
     setStatus('Menyalakan kamera…');
     await nyalakanKamera(video);
 
+    // 5 langkah: lurus, lurus, toleh ke satu sisi, toleh ke sisi sebaliknya, lurus
+    const langkah = [
+      { teks: 'Lihat lurus ke kamera', cek: r => Math.abs(r - 0.5) < 0.07 },
+      { teks: 'Tetap lurus, jangan bergerak', cek: r => Math.abs(r - 0.5) < 0.07 },
+      { teks: 'Tolehkan kepala sedikit ke kiri ←', cek: r => Math.abs(r - 0.5) > 0.12 && Math.abs(r - 0.5) < 0.3 },
+      { teks: 'Sekarang tolehkan sedikit ke kanan →', cek: null },
+      { teks: 'Kembali lihat lurus', cek: r => Math.abs(r - 0.5) < 0.07 }
+    ];
+    const TAHAN = 4;               // posisi harus ditahan beberapa frame berturut-turut
     const descriptors = [];
+    let sisi = 0, tahan = 0;
     const mulai = Date.now();
-    setStatus('Lihat ke kamera, tahan…');
-    await sleep(700);
-    while (descriptors.length < 3) {
-      if (Date.now() - mulai > 40000) throw new Error('Waktu habis. Cari tempat lebih terang lalu coba lagi.');
+
+    while (descriptors.length < langkah.length) {
+      if (Date.now() - mulai > 60000) throw new Error('Waktu habis. Cari tempat lebih terang lalu coba lagi.');
+      const i = descriptors.length, L = langkah[i];
       const det = await faceapi.detectSingleFace(video, detOpt()).withFaceLandmarks().withFaceDescriptor();
-      const ok = det && det.detection.score > 0.7 && det.detection.box.width / video.videoWidth > 0.22;
-      $('ovalDaftar').classList.toggle('ok', !!ok);
-      if (!ok) { setStatus(det ? 'Dekatkan wajah ke kamera' : 'Wajah belum terlihat'); await sleep(250); continue; }
+      const jelas = det && det.detection.score > 0.7 && det.detection.box.width / video.videoWidth > 0.22;
+      if (!jelas) {
+        $('ovalDaftar').classList.remove('ok'); tahan = 0;
+        setStatus(det ? 'Dekatkan wajah ke kamera' : 'Wajah belum terlihat'); await sleep(100); continue;
+      }
+      const r = arahKepala(det.landmarks);
+      // langkah ke-4: harus menoleh ke sisi KEBALIKAN dari langkah ke-3
+      const pas = L.cek ? L.cek(r) : (Math.sign(r - 0.5) === -sisi && Math.abs(r - 0.5) > 0.12 && Math.abs(r - 0.5) < 0.3);
+      $('ovalDaftar').classList.toggle('ok', pas);
+
+      if (!pas) { tahan = 0; setStatus(`${L.teks} (${i + 1}/${langkah.length})`); await sleep(60); continue; }
+      tahan++;
+      setStatus(`${L.teks} — tahan ${'●'.repeat(tahan)}${'○'.repeat(Math.max(0, TAHAN - tahan))}`);
+      if (tahan < TAHAN) { await sleep(60); continue; }
+
+      if (i === 2) sisi = Math.sign(r - 0.5);
       descriptors.push(Array.from(det.descriptor));
-      $('s' + descriptors.length).classList.add('on');
-      if (descriptors.length < 3) { setStatus(`Foto ${descriptors.length}/3 ✓ — gerakkan kepala sedikit`); await sleep(1000); }
+      tahan = 0;
+      const bar = $('s' + Math.min(3, Math.ceil(descriptors.length * 3 / langkah.length)));
+      if (bar) bar.classList.add('on');
+      if (descriptors.length < langkah.length) {
+        setStatus(`Foto ${descriptors.length}/${langkah.length} ✓`);
+        await sleep(900);
+      }
     }
 
     setStatus('Menyimpan…');
