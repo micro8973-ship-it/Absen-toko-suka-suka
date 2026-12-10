@@ -253,8 +253,8 @@
 const API_URL = 'https://script.google.com/macros/s/AKfycbxMOjlI0VtmPYjk6PTHaciwizjdMZABODky3KYBCDDpCd_8MhM5-1LAIadQSPAYAz3c/exec';
 
 const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
-const WAJIB_KEDIP = true;        // cek "liveness": harus berkedip supaya tidak bisa pakai foto
-const BATAS_WAKTU_DETIK = 20;    // waktu maksimal scan wajah
+const WAJIB_KEDIP = true;        // cek "liveness": harus memejamkan mata supaya tidak bisa pakai foto
+const BATAS_WAKTU_DETIK = 30;    // waktu maksimal scan wajah
 
 /* ================= UTIL ================= */
 const $ = id => document.getElementById(id);
@@ -342,44 +342,53 @@ function ear(mata){ // eye aspect ratio
  */
 async function scanWajah(video, setStatus, setOval){
   const mulai = Date.now();
-  let dasar = null, sampel = [], fase = WAJIB_KEDIP ? 'kalibrasi' : 'siap';
+  const cepat = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.4 });
+  let dasar = null, sampel = [], fase = WAJIB_KEDIP ? 'kalibrasi' : 'siap', minE = 9;
 
   while (Date.now() - mulai < BATAS_WAKTU_DETIK * 1000) {
     if (!streamAktif) throw new Error('Kamera berhenti.');
-    const det = await faceapi.detectSingleFace(video, detOpt()).withFaceLandmarks();
 
+    if (fase === 'siap') {
+      setStatus('Mengenali wajah…');
+      const full = await faceapi.detectSingleFace(video, detOpt()).withFaceLandmarks().withFaceDescriptor();
+      if (full) return Array.from(full.descriptor);
+      await sleep(60); continue;
+    }
+
+    // Landmark versi ringan supaya cepat di HP
+    const det = await faceapi.detectSingleFace(video, cepat).withFaceLandmarks(true);
     if (!det) {
-      setOval(false); setStatus('Wajah belum terlihat — posisikan di dalam bingkai');
-      await sleep(80); continue;
+      // wajah sempat hilang saat mata terpejam? anggap tetap di fase yang sama
+      if (fase !== 'tutup') { setOval(false); setStatus('Wajah belum terlihat — posisikan di dalam bingkai'); }
+      await sleep(30); continue;
     }
     const lebar = det.detection.box.width / video.videoWidth;
-    if (lebar < 0.22) { setOval(false); setStatus('Dekatkan wajah ke kamera'); await sleep(80); continue; }
+    if (lebar < 0.2) { setOval(false); setStatus('Dekatkan wajah ke kamera'); await sleep(30); continue; }
     setOval(true);
 
     const e = (ear(det.landmarks.getLeftEye()) + ear(det.landmarks.getRightEye())) / 2;
 
     if (fase === 'kalibrasi') {
       sampel.push(e);
-      setStatus('Tahan sebentar…');
-      if (sampel.length >= 6) { dasar = sampel.reduce((a,b)=>a+b,0) / sampel.length; fase = 'tunggu'; }
+      setStatus('Buka mata, tahan sebentar…');
+      if (sampel.length >= 5) {
+        sampel.sort((x, y) => x - y);
+        dasar = sampel[Math.floor(sampel.length / 2)];   // median, tahan terhadap kedip tak sengaja
+        fase = 'tunggu';
+      }
     } else if (fase === 'tunggu') {
-      setStatus('Sekarang kedipkan mata 👁️');
-      if (e < dasar * 0.75) fase = 'tutup';
-      else dasar = dasar * 0.9 + e * 0.1;
+      setStatus('Pejamkan mata ±1 detik, lalu buka 😌');
+      if (e < dasar * 0.8) { fase = 'tutup'; minE = e; }
+      else if (e > dasar) dasar = dasar * 0.8 + e * 0.2;   // ikuti kalau mata makin terbuka
     } else if (fase === 'tutup') {
-      setStatus('Bagus, buka mata…');
-      if (e > dasar * 0.88) fase = 'siap';
+      setStatus('Bagus… sekarang buka mata');
+      minE = Math.min(minE, e);
+      if (e > dasar * 0.9 && e > minE * 1.2) fase = 'siap';
     }
-
-    if (fase === 'siap') {
-      setStatus('Mengenali wajah…');
-      const full = await faceapi.detectSingleFace(video, detOpt()).withFaceLandmarks().withFaceDescriptor();
-      if (full) return Array.from(full.descriptor);
-    }
-    await sleep(40);
+    await sleep(15);
   }
   throw new Error(WAJIB_KEDIP
-    ? 'Waktu habis. Pastikan wajah terlihat jelas lalu berkedip sekali.'
+    ? 'Waktu habis. Hadapkan wajah lurus ke kamera di tempat terang, pejamkan mata ±1 detik, lalu buka.'
     : 'Waktu habis. Wajah tidak terdeteksi.');
 }
 
@@ -656,6 +665,7 @@ $('btnFoto').onclick = async () => {
     await Promise.all([
       faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
       faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+      faceapi.nets.faceLandmark68TinyNet.loadFromUri(MODEL_URL),
       faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
     ]);
     $('loading').style.display = 'none';
