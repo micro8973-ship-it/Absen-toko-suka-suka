@@ -254,7 +254,8 @@ const API_URL = 'https://script.google.com/macros/s/AKfycbxMOjlI0VtmPYjk6PTHaciw
 
 const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const WAJIB_TOLEH = true;        // cek "orang asli": harus menoleh, foto tidak bisa
-const BATAS_WAKTU_DETIK = 25;    // waktu maksimal scan wajah
+const BATAS_WAKTU_DETIK = 25;
+const BATAS_TOLEH = 0.09;       // seberapa jauh harus menoleh (0.06 mudah, 0.12 sulit)    // waktu maksimal scan wajah
 
 /* ================= UTIL ================= */
 const $ = id => document.getElementById(id);
@@ -379,7 +380,7 @@ async function scanWajah(video, setStatus, setOval){
       if (hitung >= 2) { fase = 'toleh'; hitung = 0; }
     } else if (fase === 'toleh') {
       setStatus('Tolehkan kepala sedikit ke kiri atau kanan ↔');
-      hitung = off > 0.14 ? hitung + 1 : 0;
+      hitung = off > BATAS_TOLEH ? hitung + 1 : 0;
       if (hitung >= 2) { fase = 'kembali'; hitung = 0; }
     } else if (fase === 'kembali') {
       setStatus('Bagus! Sekarang kembali lurus');
@@ -611,11 +612,11 @@ $('btnFoto').onclick = async () => {
     const langkah = [
       { teks: 'Lihat lurus ke kamera', cek: r => Math.abs(r - 0.5) < 0.07 },
       { teks: 'Tetap lurus, jangan bergerak', cek: r => Math.abs(r - 0.5) < 0.07 },
-      { teks: 'Tolehkan kepala sedikit ke kiri ←', cek: r => Math.abs(r - 0.5) > 0.12 && Math.abs(r - 0.5) < 0.3 },
-      { teks: 'Sekarang tolehkan sedikit ke kanan →', cek: null },
+      { teks: 'Tolehkan kepala sedikit ke kiri ←', toleh: true, cek: r => Math.abs(r - 0.5) > BATAS_TOLEH },
+      { teks: 'Sekarang tolehkan sedikit ke kanan →', toleh: true, cek: null },
       { teks: 'Kembali lihat lurus', cek: r => Math.abs(r - 0.5) < 0.07 }
     ];
-    const TAHAN = 4;               // posisi harus ditahan beberapa frame berturut-turut
+    const TAHAN = 3;               // posisi harus ditahan beberapa frame berturut-turut
     const descriptors = [];
     let sisi = 0, tahan = 0;
     const mulai = Date.now();
@@ -624,17 +625,29 @@ $('btnFoto').onclick = async () => {
       if (Date.now() - mulai > 60000) throw new Error('Waktu habis. Cari tempat lebih terang lalu coba lagi.');
       const i = descriptors.length, L = langkah[i];
       const det = await faceapi.detectSingleFace(video, detOpt()).withFaceLandmarks().withFaceDescriptor();
-      const jelas = det && det.detection.score > 0.7 && det.detection.box.width / video.videoWidth > 0.22;
+      // saat menoleh, skor deteksi wajar turun, jadi batasnya dilonggarkan
+      const jelas = det && det.detection.score > (L.toleh ? 0.45 : 0.65) && det.detection.box.width / video.videoWidth > 0.18;
       if (!jelas) {
         $('ovalDaftar').classList.remove('ok'); tahan = 0;
         setStatus(det ? 'Dekatkan wajah ke kamera' : 'Wajah belum terlihat'); await sleep(100); continue;
       }
       const r = arahKepala(det.landmarks);
       // langkah ke-4: harus menoleh ke sisi KEBALIKAN dari langkah ke-3
-      const pas = L.cek ? L.cek(r) : (Math.sign(r - 0.5) === -sisi && Math.abs(r - 0.5) > 0.12 && Math.abs(r - 0.5) < 0.3);
+      const pas = L.cek ? L.cek(r) : (Math.sign(r - 0.5) === -sisi && Math.abs(r - 0.5) > BATAS_TOLEH);
       $('ovalDaftar').classList.toggle('ok', pas);
 
-      if (!pas) { tahan = 0; setStatus(`${L.teks} (${i + 1}/${langkah.length})`); await sleep(60); continue; }
+      if (!pas) {
+        tahan = 0;
+        let info = '';
+        if (L.toleh) {
+          // indikator seberapa jauh sudah menoleh
+          const persen = Math.min(100, Math.round(Math.abs(r - 0.5) / BATAS_TOLEH * 100));
+          const salahArah = !L.cek && sisi && Math.sign(r - 0.5) === sisi && Math.abs(r - 0.5) > 0.04;
+          info = salahArah ? ' — arah sebaliknya' : ` — ${persen}%`;
+        }
+        setStatus(`${L.teks}${info} (${i + 1}/${langkah.length})`);
+        await sleep(40); continue;
+      }
       tahan++;
       setStatus(`${L.teks} — tahan ${'●'.repeat(tahan)}${'○'.repeat(Math.max(0, TAHAN - tahan))}`);
       if (tahan < TAHAN) { await sleep(60); continue; }
